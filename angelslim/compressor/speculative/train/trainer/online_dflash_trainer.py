@@ -97,14 +97,26 @@ class TargetEmbeddingsAndHead(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        text_config = getattr(config, "text_config", None)
+        vocab_size = getattr(config, "vocab_size", None) or getattr(
+            text_config, "vocab_size", None
+        )
+        hidden_size = getattr(config, "hidden_size", None) or getattr(
+            text_config, "hidden_size", None
+        )
+        if vocab_size is None or hidden_size is None:
+            raise ValueError(
+                "Target config must define vocab_size and hidden_size either "
+                "at top level or under text_config."
+            )
 
         self.embed_tokens = nn.Embedding(
-            config.vocab_size,
-            config.hidden_size,
+            vocab_size,
+            hidden_size,
             padding_idx=getattr(config, "pad_token_id", None),
         )
 
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
 
     @classmethod
     def from_pretrained(
@@ -143,14 +155,31 @@ class TargetEmbeddingsAndHead(nn.Module):
                 index = json.load(f)
             weight_map = index.get("weight_map", {})
 
-            if embed_key in weight_map:
-                files_to_load[embed_key] = weight_map[embed_key]
+            embed_key_candidates = [
+                embed_key,
+                "model.language_model.embed_tokens.weight",
+                "language_model.embed_tokens.weight",
+            ]
+            resolved_embed_key = next((k for k in embed_key_candidates if k in weight_map), None)
+            if resolved_embed_key is not None:
+                files_to_load[resolved_embed_key] = weight_map[resolved_embed_key]
             else:
-                raise ValueError(f"Embedding key '{embed_key}' not found in weight map.")
+                raise ValueError(
+                    f"Embedding key '{embed_key}' not found in weight map. "
+                    f"Tried: {embed_key_candidates}"
+                )
 
             if not tie_weights:
-                if lm_head_key in weight_map:
-                    files_to_load[lm_head_key] = weight_map[lm_head_key]
+                lm_head_key_candidates = [
+                    lm_head_key,
+                    "model.lm_head.weight",
+                    "language_model.lm_head.weight",
+                ]
+                resolved_lm_head_key = next(
+                    (k for k in lm_head_key_candidates if k in weight_map), None
+                )
+                if resolved_lm_head_key is not None:
+                    files_to_load[resolved_lm_head_key] = weight_map[resolved_lm_head_key]
         else:
             safetensors = glob.glob(os.path.join(model_path, "*.safetensors"))
             bins = glob.glob(os.path.join(model_path, "*.bin"))
@@ -199,9 +228,9 @@ class TargetEmbeddingsAndHead(nn.Module):
             gc.collect()
 
         for k, tensor in state_dict_part.items():
-            if k == target_embed_key:
+            if k == target_embed_key or k.endswith("embed_tokens.weight"):
                 self.embed_tokens.weight.data.copy_(tensor)
-            elif k == target_head_key:
+            elif k == target_head_key or k.endswith("lm_head.weight"):
                 if tensor.shape == self.lm_head.weight.data.shape:
                     self.lm_head.weight.data.copy_(tensor)
 

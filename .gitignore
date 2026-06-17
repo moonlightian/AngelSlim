@@ -19,6 +19,7 @@ output*/
 logs*/
 outs/
 wandb/
+cache/
 tools/results/
 __pycache__/outputs/
 __pycache__/

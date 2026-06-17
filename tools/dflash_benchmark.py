@@ -32,6 +32,7 @@ Usage (8 GPUs)::
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import time
@@ -42,7 +43,7 @@ from typing import Any, List, Optional
 
 import numpy as np
 import torch
-from datasets import Features, Sequence, Value, load_dataset
+from datasets import Dataset, Features, Sequence, Value, load_dataset
 from loguru import logger
 from rich import print
 from torch import distributed as torch_dist
@@ -101,6 +102,19 @@ def _dist_gather(obj: Any, dst: int = 0) -> Optional[List[Any]]:
 # mt-bench).
 # ---------------------------------------------------------------------------
 def load_and_process_dataset(data_name: str):
+    if data_name == "synthetic":
+        prompts = [
+            "Explain why speculative decoding can improve autoregressive inference speed.",
+            "Solve the equation 3x + 17 = 65 and explain each step.",
+            "Write a concise Python function that checks whether a string is a palindrome.",
+            "Summarize the main tradeoffs between model size, latency, and throughput.",
+            "Given a list of numbers, describe an algorithm to find the top k elements efficiently.",
+            "Explain the difference between training loss and token-level accuracy.",
+            "Draft a short plan for debugging a CUDA out-of-memory error during inference.",
+            "Compute the first ten Fibonacci numbers and explain the recurrence.",
+        ]
+        return Dataset.from_dict({"turns": [[prompt] for prompt in prompts]})
+
     if data_name == "gsm8k":
         ds = load_dataset("openai/gsm8k", "main", split="test")
         fmt = (
@@ -241,6 +255,17 @@ def cuda_time() -> float:
     return time.perf_counter()
 
 
+def _module_device(module) -> torch.device:
+    return next(module.parameters()).device
+
+
+def _target_input_device(target) -> torch.device:
+    try:
+        return target.get_input_embeddings().weight.device
+    except Exception:
+        return _module_device(target)
+
+
 @torch.inference_mode()
 def dflash_generate(
     model,
@@ -264,7 +289,7 @@ def dflash_generate(
         device=model.device,
     )
     position_ids = torch.arange(output_ids.shape[1], device=model.device).unsqueeze(0)
-    past_key_values_target = DynamicCache()
+    past_key_values_target = None
     past_key_values_draft = DynamicCache()
 
     # Prefill stage
@@ -277,11 +302,14 @@ def dflash_generate(
         logits_to_keep=1,
         output_hidden_states=True if block_size > 1 else False,
     )
+    past_key_values_target = output.past_key_values
 
     output_ids[:, :num_input_tokens] = input_ids
     output_ids[:, num_input_tokens : num_input_tokens + 1] = sample_fn(output.logits, temperature)
     if block_size > 1:
-        target_hidden = extract_context_feature_fn(output.hidden_states, model.target_layer_ids)
+        target_hidden = extract_context_feature_fn(
+            output.hidden_states, model.target_layer_ids
+        ).to(model.device)
 
     time_to_first_token = cuda_time() - prefill_start
 
@@ -321,6 +349,7 @@ def dflash_generate(
             use_cache=True,
             output_hidden_states=True if block_size > 1 else False,
         )
+        past_key_values_target = output.past_key_values
 
         posterior = sample_fn(output.logits, temperature)
         acceptance_length = (
@@ -333,11 +362,12 @@ def dflash_generate(
 
         acceptance_lengths.append(acceptance_length + 1)
         start += acceptance_length + 1
-        past_key_values_target.crop(start)
+        if hasattr(past_key_values_target, "crop"):
+            past_key_values_target.crop(start)
         if block_size > 1:
             target_hidden = extract_context_feature_fn(
                 output.hidden_states, model.target_layer_ids
-            )[:, : acceptance_length + 1, :]
+            )[:, : acceptance_length + 1, :].to(model.device)
 
         if stop_token_ids is not None and any(
             stop_token_id in output_ids[:, num_input_tokens:] for stop_token_id in stop_token_ids
@@ -404,6 +434,19 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=16384)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--target-device-map",
+        type=str,
+        default="single",
+        choices=["single", "auto"],
+        help="'single' loads the target on cuda:LOCAL_RANK; 'auto' shards it with HF device_map=auto.",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=str,
+        default=None,
+        help="Optional path to save benchmark summary as JSON on rank 0.",
+    )
     args = parser.parse_args()
 
     random.seed(0)
@@ -434,15 +477,19 @@ def main() -> None:
     installed_flash_attn = has_flash_attn()
     attn_impl = "flash_attention_2" if installed_flash_attn else "sdpa"
 
-    target = (
-        AutoModelForCausalLM.from_pretrained(
-            args.model_name_or_path,
-            attn_implementation=attn_impl,
-            dtype=torch.bfloat16,
-        )
-        .to(device)
-        .eval()
+    target_kwargs = dict(
+        attn_implementation=attn_impl,
+        dtype=torch.bfloat16,
     )
+    if args.target_device_map == "auto":
+        target_kwargs["device_map"] = "auto"
+        target_kwargs["max_memory"] = {idx: "36GiB" for idx in range(torch.cuda.device_count())}
+    target = AutoModelForCausalLM.from_pretrained(
+        args.model_name_or_path,
+        **target_kwargs,
+    ).eval()
+    if args.target_device_map == "single":
+        target = target.to(device)
 
     draft_model = (
         DraftModelCls.from_pretrained(
@@ -473,7 +520,9 @@ def main() -> None:
             input_text = tokenizer.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
             )
-            input_ids = tokenizer.encode(input_text, return_tensors="pt").to(target.device)
+            input_ids = tokenizer.encode(input_text, return_tensors="pt").to(
+                _target_input_device(target)
+            )
 
             response = {}
             for bs in [1, block_size]:
@@ -507,7 +556,10 @@ def main() -> None:
 
     t1 = np.mean([r[1].time_per_output_token for r in responses])
     tb = np.mean([r[block_size].time_per_output_token for r in responses])
-    print(f"[draft_arch={args.draft_arch}] Decoding speedup: {t1 / tb:.2f}")
+    speedup = t1 / tb
+    print(f"[draft_arch={args.draft_arch}] Target-only time/token: {t1:.6f}s")
+    print(f"[draft_arch={args.draft_arch}] Speculative time/token: {tb:.6f}s")
+    print(f"[draft_arch={args.draft_arch}] Decoding speedup: {speedup:.2f}")
 
     tau = np.mean([np.mean(r[block_size].acceptance_lengths) for r in responses])
     print(f"[draft_arch={args.draft_arch}] Average Acceptance length: {tau:.2f}")
@@ -520,6 +572,26 @@ def main() -> None:
         f"[draft_arch={args.draft_arch}] Acceptance length histogram: "
         f"{[f'{x * 100:.1f}%' for x in histogram]}"
     )
+
+    if args.output_json:
+        summary = {
+            "draft_arch": args.draft_arch,
+            "dataset": args.dataset,
+            "max_samples": args.max_samples,
+            "num_responses": len(responses),
+            "max_new_tokens": args.max_new_tokens,
+            "block_size": block_size,
+            "target_device_map": args.target_device_map,
+            "attn_implementation": attn_impl,
+            "target_only_time_per_output_token_s": float(t1),
+            "speculative_time_per_output_token_s": float(tb),
+            "decoding_speedup": float(speedup),
+            "average_acceptance_length": float(tau),
+            "acceptance_length_histogram": [float(x) for x in histogram],
+        }
+        with open(args.output_json, "w") as f:
+            json.dump(summary, f, indent=2, sort_keys=True)
+        print(f"[draft_arch={args.draft_arch}] Saved summary JSON: {args.output_json}")
 
 
 if __name__ == "__main__":

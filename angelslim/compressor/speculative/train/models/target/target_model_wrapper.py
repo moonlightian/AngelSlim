@@ -624,7 +624,10 @@ class BaseBackend(ABC):
         # Offset by 1 to skip embedding layer
         embed_offset = 1
 
-        selected_hiddens = [hidden_states[layer_id + embed_offset] for layer_id in aux_layer_ids]
+        output_device = hidden_states[embed_offset].device
+        selected_hiddens = [
+            hidden_states[layer_id + embed_offset].to(output_device) for layer_id in aux_layer_ids
+        ]
 
         return torch.cat(selected_hiddens, dim=-1)
 

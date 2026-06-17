@@ -38,15 +38,19 @@ export PYTHONPATH=$ROOT_DIR:${PYTHONPATH:-}
 
 NUM_GPUS=${1:-8}
 ATTENTION_BACKEND=${2:-flex_attention}
+PER_DEVICE_TRAIN_BATCH_SIZE=${PER_DEVICE_TRAIN_BATCH_SIZE:-1}
+NUM_ANCHORS=${NUM_ANCHORS:-64}
+LOGGING_STEPS=${LOGGING_STEPS:-1}
 
 # ==========================================================================
 # Paths — set these before running (left empty by default for portability)
 # ==========================================================================
-TARGET_MODEL_PATH=${TARGET_MODEL_PATH:-""}
-DRAFT_CONFIG_PATH=${DRAFT_CONFIG_PATH:-"${ROOT_DIR}/configs/qwen3_dflash.json"}
-TRAIN_HIDDEN_PATH=${TRAIN_HIDDEN_PATH:-""}
+TARGET_MODEL_PATH=${TARGET_MODEL_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/models/qwen3d5_35b_a3b"}
+DRAFT_CONFIG_PATH=${DRAFT_CONFIG_PATH:-"${ROOT_DIR}/configs/qwen3d6_dflash.json"}
+DRAFT_INIT_MODEL_PATH=${DRAFT_INIT_MODEL_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/models/dflash/Qwen3.6-35B-A3B-DFlash"}
+TRAIN_HIDDEN_PATH=${TRAIN_HIDDEN_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/dflash_train_output/shard_00000/"}
 EVAL_HIDDEN_PATH=${EVAL_HIDDEN_PATH:-""}
-OUTPUT_DIR=${OUTPUT_DIR:-"${ROOT_DIR}/outputs/qwen3-4b-dflash-offline"}
+OUTPUT_DIR=${OUTPUT_DIR:-"${ROOT_DIR}/outputs/qwen3d6-35b-dflash-offline-dflash-init-matplotlib"}
 
 if [ -z "$TARGET_MODEL_PATH" ]; then
     echo "[ERROR] TARGET_MODEL_PATH is empty. Export it to your local Qwen3 (or other) HF model dir."
@@ -61,13 +65,19 @@ fi
 # ==========================================================================
 # torch.compile / inductor kernel cache
 # ==========================================================================
-export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-${ROOT_DIR}/cache/compiled_kernels}
+export TMPDIR=${TMPDIR:-/tmp/angelslim_${USER:-user}}
+mkdir -p "$TMPDIR"
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-${TMPDIR}/triton_cache}
+export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-${TMPDIR}/compiled_kernels}
+export MPLCONFIGDIR=${MPLCONFIGDIR:-${TMPDIR}/matplotlib}
+mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$MPLCONFIGDIR"
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 # ==========================================================================
 # WandB configuration
 # ==========================================================================
-export WANDB_PROJECT=${WANDB_PROJECT:-"angelslim-qwen3-4b-dflash"}
-WANDB_RUN_NAME=${WANDB_RUN_NAME:-"angelslim-qwen3-4b-dflash-offline-fp32master"}
+export WANDB_PROJECT=${WANDB_PROJECT:-"angelslim-qwen3d6-4b-dflash"}
+WANDB_RUN_NAME=${WANDB_RUN_NAME:-"angelslim-qwen3d6-4b-dflash-offline-fp32master"}
 
 # ==========================================================================
 # Multi-node configuration (optional)
@@ -112,11 +122,13 @@ if [ -n "$EVAL_HIDDEN_PATH" ]; then
 fi
 
 echo "[INFO] Draft config: $DRAFT_CONFIG_PATH"
+echo "[INFO] Draft init model: ${DRAFT_INIT_MODEL_PATH:-<none>}"
 echo "[INFO] Target model: $TARGET_MODEL_PATH"
 echo "[INFO] Train hidden path: $TRAIN_HIDDEN_PATH"
 echo "[INFO] Eval hidden path: ${EVAL_HIDDEN_PATH:-<none>}"
 echo "[INFO] Output dir: $OUTPUT_DIR"
 echo "[INFO] Attention backend (draft): $ATTENTION_BACKEND"
+echo "[INFO] Draft architecture: dflash (--draft_arch dflash)"
 echo "[INFO] WandB project: $WANDB_PROJECT, run: $WANDB_RUN_NAME"
 echo ""
 
@@ -127,11 +139,13 @@ torchrun $DISTRIBUTED_ARGS \
     $ROOT_DIR/tools/train_dflash_offline.py \
     --target_model_name_or_path $TARGET_MODEL_PATH \
     --draft_model_config_path $DRAFT_CONFIG_PATH \
+    ${DRAFT_INIT_MODEL_PATH:+--draft_model_init_path $DRAFT_INIT_MODEL_PATH} \
+    --draft_arch dflash \
     --train_hidden_path $TRAIN_HIDDEN_PATH \
     $EVAL_FLAGS \
     --output_dir $OUTPUT_DIR \
     --num_train_epochs 12 \
-    --per_device_train_batch_size 2 \
+    --per_device_train_batch_size $PER_DEVICE_TRAIN_BATCH_SIZE \
     --learning_rate 6e-4 \
     --warmup_ratio 0.04 \
     --max_grad_norm 1.0 \
@@ -139,9 +153,9 @@ torchrun $DISTRIBUTED_ARGS \
     --chat_template_type qwen3 \
     --attention_backend $ATTENTION_BACKEND \
     --block_size 16 \
-    --num_anchors 512 \
+    --num_anchors $NUM_ANCHORS \
     --loss_decay_gamma 7 \
-    --logging_steps 50 \
+    --logging_steps $LOGGING_STEPS \
     --save_strategy steps \
     --save_steps 5000 \
     --bf16 \
@@ -149,6 +163,7 @@ torchrun $DISTRIBUTED_ARGS \
     --dataloader_drop_last \
     --fsdp "shard_grad_op auto_wrap" \
     --fsdp_config ${ROOT_DIR}/configs/fsdp_config.json \
-    --report_to wandb \
+    --report_to none \
+    --plot_metrics \
     --wandb_project $WANDB_PROJECT \
     --wandb_run_name $WANDB_RUN_NAME

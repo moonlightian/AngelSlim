@@ -188,10 +188,13 @@ class OnlineDatasetBuilder(DatasetBuilder):
 
     def _preprocess_function(self, examples: Dict[str, List]) -> Dict[str, List]:
         new_examples = {"input_ids": [], "attention_mask": [], "loss_mask": []}
+        conversations = examples.get("conversations") or examples.get("messages")
+        if conversations is None:
+            raise KeyError("Expected either 'conversations' or 'messages' in training data")
 
-        for i in range(len(examples["id"])):
+        for i in range(len(conversations)):
             try:
-                processed_example = self._process_single_conversation(examples["conversations"][i])
+                processed_example = self._process_single_conversation(conversations[i])
 
                 if processed_example is not None:
                     for key, value in processed_example.items():
@@ -344,6 +347,18 @@ class OnlineDatasetBuilder(DatasetBuilder):
         return content
 
     def _build_messages(self, source: List[Dict]) -> List[Dict]:
+        source = [
+            {
+                "role": turn.get("role") or {"human": "user", "gpt": "assistant"}.get(turn.get("from")),
+                "content": turn.get("content", turn.get("value", "")),
+            }
+            for turn in source
+            if isinstance(turn, dict)
+        ]
+
+        if not source:
+            return []
+
         # System message
         if source[0]["role"] != "system":
             messages = [{"role": "system", "content": self.system_prompt}]

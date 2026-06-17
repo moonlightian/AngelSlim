@@ -57,6 +57,26 @@ def parse_args():
         default="bfloat16",
         choices=["float16", "bfloat16", "float32"],
     )
+    parser.add_argument(
+        "--target_attn_implementation",
+        type=str,
+        default="flash_attention_2",
+        choices=["flash_attention_2", "sdpa", "eager"],
+        help="Attention implementation used when loading the HF target model",
+    )
+    parser.add_argument(
+        "--target_device_map",
+        type=str,
+        default=None,
+        help="Optional device_map for loading the HF target model, for example 'auto'",
+    )
+    parser.add_argument(
+        "--attention_backend",
+        type=str,
+        default="flex_attention",
+        choices=["flex_attention", "sdpa", "eager"],
+        help="DFlash draft attention backend recorded for this generation run",
+    )
     parser.add_argument("--trust_remote_code", action="store_true", default=True)
 
     # Data
@@ -139,6 +159,7 @@ def main():
             f"Please set it in {args.draft_model_config_path}"
         )
     rank0_print(f"DFlash target layer IDs: {target_layer_ids}")
+    rank0_print(f"DFlash attention backend: {args.attention_backend}")
 
     # --------------------------------------------------------------------------
     # 2. Load target model (on this rank's GPU)
@@ -147,12 +168,18 @@ def main():
     torch_dtype = dtype_map.get(args.torch_dtype, torch.bfloat16)
 
     rank0_print("Loading target model...")
+    rank0_print(f"Target model attention implementation: {args.target_attn_implementation}")
+    target_model_kwargs = {"attn_implementation": args.target_attn_implementation}
+    if args.target_device_map is not None:
+        rank0_print(f"Target model device_map: {args.target_device_map}")
+        target_model_kwargs["device_map"] = args.target_device_map
     target_model = create_target_model(
         backend=args.target_backend,
         model_path=args.target_model_name_or_path,
         modal_type="LLM",
         torch_dtype=torch_dtype,
         trust_remote_code=args.trust_remote_code,
+        **target_model_kwargs,
     )
     rank0_print("Target model loaded successfully")
 
