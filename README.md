@@ -257,6 +257,108 @@ bash scripts/speculative/train_eagle3_online.sh
 
 Training and Deployment Guide for Eagle3: [LLM](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/eagle.html) | [VLM](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/vlm_eagle.html) | [Audio(ASR)](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/audio_asr_eagle.html) | [Audio(TTS)](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/audio_tts_eagle.html).
 
+##### DFlash/DFlare Offline Training
+
+This repository also includes an offline DFlash/DFlare training workflow. It first pre-generates target-model hidden states into `.ckpt` files, then trains the draft model from those cached hidden states. This avoids running the target model in every training step and makes large-target draft training easier to reproduce and inspect.
+
+The workflow has four stages:
+
+1. Prepare the target model, training data, and draft config.
+2. Generate DFlash hidden-state `.ckpt` files.
+3. Train either a DFlare or DFlash draft model offline.
+4. Validate the checkpoint schema and benchmark target-only decoding against speculative decoding.
+
+Before generating hidden states, update the path settings near the top of `scripts/speculative/generate_dflash_data.sh`:
+
+```shell
+TARGET_MODEL_PATH=/path/to/target_model
+TRAIN_DATA_PATH=/path/to/train.jsonl
+OUTPUT_DIR=/path/to/dflash_train_output
+```
+
+Then run:
+
+```shell
+bash scripts/speculative/generate_dflash_data.sh 8 flex_attention
+```
+
+The generated files are saved under `OUTPUT_DIR/shard_00000/`. Each `.ckpt` sample contains `input_ids`, `hidden_states`, `loss_mask`, and `attention_mask`. `hidden_states` stores the concatenated target-layer features selected by `dflash_config.target_layer_ids` in `configs/qwen3d6_dflash.json`.
+
+To train a DFlare draft:
+
+```shell
+export TARGET_MODEL_PATH=/path/to/target_model
+export DRAFT_CONFIG_PATH=./configs/qwen3d6_dflash.json
+export DRAFT_INIT_MODEL_PATH=/path/to/official_or_existing_draft
+export TRAIN_HIDDEN_PATH=/path/to/dflash_train_output/shard_00000
+export OUTPUT_DIR=./outputs/qwen3d6-35b-dflare-offline-dflash-init
+
+bash scripts/speculative/run_dflare_offline.sh 8 flex_attention
+```
+
+DFlare uses `--draft_arch dflare` and includes DFlare-specific parameters such as `layer_fusion_weights`, `k_proj_target`, and `v_proj_target`. `--draft_model_init_path` can initialize the draft from an existing DFlash/DFlare checkpoint. When initializing DFlare from DFlash weights, matching tensors are loaded directly and DFlare-only tensors keep their default initialization.
+
+To produce a checkpoint that matches the official DFlash/vLLM-style draft schema, train DFlash instead:
+
+```shell
+export TARGET_MODEL_PATH=/path/to/target_model
+export DRAFT_CONFIG_PATH=./configs/qwen3d6_dflash.json
+export DRAFT_INIT_MODEL_PATH=/path/to/official_dflash_checkpoint
+export TRAIN_HIDDEN_PATH=/path/to/dflash_train_output/shard_00000
+export OUTPUT_DIR=./outputs/qwen3d6-35b-dflash-offline-dflash-init
+
+bash scripts/speculative/run_dflash_offline.sh 8 flex_attention
+```
+
+DFlash uses `--draft_arch dflash`. Its checkpoint should contain `fc.weight` and should not contain DFlare-only keys such as `layer_fusion_weights`, `k_proj_target`, or `v_proj_target`.
+
+With `--plot_metrics`, training writes the following artifacts to `OUTPUT_DIR`:
+
+```text
+checkpoint-*/
+metrics_summary.json
+training_metrics_dashboard.png
+loss_curve.png
+batch_loss_curve.png
+accuracy_curve.png
+learning_rate_curve.png
+grad_norm_curve.png
+```
+
+You can quickly validate a DFlash checkpoint schema with:
+
+```shell
+python - <<'PY'
+from safetensors import safe_open
+
+checkpoint = "./outputs/qwen3d6-35b-dflash-offline-dflash-init/checkpoint-156/model.safetensors"
+with safe_open(checkpoint, framework="pt", device="cpu") as f:
+    keys = list(f.keys())
+
+print("num_keys:", len(keys))
+print("fc.weight:", "fc.weight" in keys)
+print("layer_fusion_weights:", any("layer_fusion_weights" in k for k in keys))
+print("k_proj_target:", any("k_proj_target" in k for k in keys))
+print("v_proj_target:", any("v_proj_target" in k for k in keys))
+PY
+```
+
+Use `tools/dflash_benchmark.py` to compare target-only inference with speculative decoding. For a large target model, `--target-device-map auto` lets Hugging Face shard the target across visible GPUs:
+
+```shell
+torchrun --standalone --nproc_per_node 8 tools/dflash_benchmark.py \
+  --model-name-or-path /path/to/target_model \
+  --draft-name-or-path ./outputs/qwen3d6-35b-dflash-offline-dflash-init/checkpoint-156 \
+  --draft-arch dflash \
+  --dataset synthetic \
+  --max-samples 8 \
+  --max-new-tokens 64 \
+  --target-device-map auto \
+  --output-json ./outputs/qwen3d6-35b-dflash-offline-dflash-init/benchmark_synthetic.json
+```
+
+The benchmark reports target-only time/token, speculative time/token, speedup, average acceptance length, and the acceptance-length histogram.
+
 #### 2.2 LLM/VLM/Audio Model Quantization
 
 After installing `AngelSlim`, you can launch static FP8 quantization for the Qwen3-1.7B model with the following one-command script:

@@ -255,6 +255,119 @@ bash scripts/speculative/train_eagle3_online.sh
 ```
 
 全模态大模型的 Eagle3 训练与部署指南可参考：[LLM](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/eagle.html) | [VLM](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/vlm_eagle.html) | [Audio(ASR)](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/audio_asr_eagle.html) | [Audio(TTS)](https://angelslim.readthedocs.io/zh-cn/latest/features/speculative_decoding/eagle/audio_tts_eagle.html).
+
+##### DFlash/DFlare 离线训练流程
+
+本仓库补充了一套 DFlash/DFlare 离线训练流程，用于先从 target model 预生成 hidden states，再用这些 `.ckpt` 数据训练 draft model。离线训练不再在每个 step 内重复前向 target model，适合大模型 target 的 draft 训练、断点复现和训练曲线分析。
+
+流程分为四步：
+
+1. 准备 target model、训练数据和 draft config。
+2. 生成 DFlash hidden-state `.ckpt` 数据。
+3. 选择 DFlare 或 DFlash 架构进行离线训练。
+4. 校验 checkpoint 结构，并用 benchmark 对比 target-only 与 speculative decoding。
+
+生成 hidden-state 数据前，请根据本地环境检查 `scripts/speculative/generate_dflash_data.sh` 顶部的路径配置：
+
+```shell
+TARGET_MODEL_PATH=/path/to/target_model
+TRAIN_DATA_PATH=/path/to/train.jsonl
+OUTPUT_DIR=/path/to/dflash_train_output
+```
+
+然后运行数据生成脚本：
+
+```shell
+# NUM_GPUS 默认为 8，ATTENTION_BACKEND 默认为 flex_attention
+bash scripts/speculative/generate_dflash_data.sh 8 flex_attention
+```
+
+生成的 `.ckpt` 文件会被写入 `OUTPUT_DIR/shard_00000/`，每个样本包含：
+
+```text
+input_ids
+hidden_states
+loss_mask
+attention_mask
+```
+
+其中 `hidden_states` 是多个 target layer 的 hidden state 拼接结果，`target_layer_ids` 由 `configs/qwen3d6_dflash.json` 中的 `dflash_config.target_layer_ids` 控制。训练脚本会直接消费这些 hidden states，再通过 target embedding 和 target lm_head 构造 block-parallel speculative training loss。
+
+如果需要训练 DFlare draft model，可以运行：
+
+```shell
+export TARGET_MODEL_PATH=/path/to/target_model
+export DRAFT_CONFIG_PATH=./configs/qwen3d6_dflash.json
+export DRAFT_INIT_MODEL_PATH=/path/to/official_or_existing_draft
+export TRAIN_HIDDEN_PATH=/path/to/dflash_train_output/shard_00000
+export OUTPUT_DIR=./outputs/qwen3d6-35b-dflare-offline-dflash-init
+
+bash scripts/speculative/run_dflare_offline.sh 8 flex_attention
+```
+
+DFlare 会使用 `--draft_arch dflare`，并引入 `layer_fusion_weights`、`k_proj_target`、`v_proj_target` 等 DFlare 专属参数。`--draft_model_init_path` 支持从已有 DFlash/DFlare checkpoint 初始化；当从 DFlash 初始化 DFlare 时，匹配参数会直接加载，DFlare 专属参数会保留默认初始化。
+
+如果需要产出更接近官方 DFlash/vLLM loader 期望结构的 checkpoint，建议训练 DFlash 架构：
+
+```shell
+export TARGET_MODEL_PATH=/path/to/target_model
+export DRAFT_CONFIG_PATH=./configs/qwen3d6_dflash.json
+export DRAFT_INIT_MODEL_PATH=/path/to/official_dflash_checkpoint
+export TRAIN_HIDDEN_PATH=/path/to/dflash_train_output/shard_00000
+export OUTPUT_DIR=./outputs/qwen3d6-35b-dflash-offline-dflash-init
+
+bash scripts/speculative/run_dflash_offline.sh 8 flex_attention
+```
+
+DFlash 训练会使用 `--draft_arch dflash`，最终 checkpoint 应包含 `fc.weight`，且不应包含 DFlare 专属的 `layer_fusion_weights`、`k_proj_target`、`v_proj_target`。这一路径更适合需要对接当前 DFlash 格式 vLLM 推理链路的场景。
+
+训练完成后，`--plot_metrics` 会在 `OUTPUT_DIR` 中生成训练记录：
+
+```text
+checkpoint-*/
+metrics_summary.json
+training_metrics_dashboard.png
+loss_curve.png
+batch_loss_curve.png
+accuracy_curve.png
+learning_rate_curve.png
+grad_norm_curve.png
+```
+
+可以用下面的命令快速检查 checkpoint 是否是 DFlash 格式：
+
+```shell
+python - <<'PY'
+from safetensors import safe_open
+
+checkpoint = "./outputs/qwen3d6-35b-dflash-offline-dflash-init/checkpoint-156/model.safetensors"
+with safe_open(checkpoint, framework="pt", device="cpu") as f:
+    keys = list(f.keys())
+
+print("num_keys:", len(keys))
+print("fc.weight:", "fc.weight" in keys)
+print("layer_fusion_weights:", any("layer_fusion_weights" in k for k in keys))
+print("k_proj_target:", any("k_proj_target" in k for k in keys))
+print("v_proj_target:", any("v_proj_target" in k for k in keys))
+PY
+```
+
+推理速度对比可使用 `tools/dflash_benchmark.py`。当 target model 过大无法单卡加载时，可使用 `--target-device-map auto`：
+
+```shell
+torchrun --standalone --nproc_per_node 8 tools/dflash_benchmark.py \
+  --model-name-or-path /path/to/target_model \
+  --draft-name-or-path ./outputs/qwen3d6-35b-dflash-offline-dflash-init/checkpoint-156 \
+  --draft-arch dflash \
+  --dataset synthetic \
+  --max-samples 8 \
+  --max-new-tokens 64 \
+  --target-device-map auto \
+  --output-json ./outputs/qwen3d6-35b-dflash-offline-dflash-init/benchmark_synthetic.json
+```
+
+Benchmark 会输出 target-only time/token、speculative time/token、speedup、平均接受长度和接受长度分布。若 speculative decoding 没有加速，通常需要继续检查 draft 质量、接受长度、attention backend、batch/output length 设置，以及 target/draft 在推理路径中的设备放置。
+
 #### 2.2 LLM/VLM模型量化
 完成安装`AngelSlim`后，您可以通过以下脚本快速开始，完成`Qwen3-1.7B`模型的静态`FP8`量化：
 
