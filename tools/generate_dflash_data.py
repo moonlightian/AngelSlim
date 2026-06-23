@@ -94,6 +94,16 @@ def parse_args():
     )
     parser.add_argument("--model_max_length", type=int, default=3072)
     parser.add_argument(
+        "--truncation_side",
+        type=str,
+        default="right",
+        choices=["left", "right"],
+        help=(
+            "Tokenizer truncation side. Use 'left' for long multi-turn SFT data "
+            "when assistant labels are near the end of the sequence."
+        ),
+    )
+    parser.add_argument(
         "--block_size", type=int, default=16, help="Block size for DFlash parallel prediction"
     )
     parser.add_argument(
@@ -196,6 +206,8 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(
         args.target_model_name_or_path, trust_remote_code=True
     )
+    tokenizer.truncation_side = args.truncation_side
+    rank0_print(f"Tokenizer truncation_side: {tokenizer.truncation_side}")
 
     dataset_manager = DatasetManager(
         data_args=args,

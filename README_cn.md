@@ -260,6 +260,8 @@ bash scripts/speculative/train_eagle3_online.sh
 
 本仓库补充了一套 DFlash/DFlare 离线训练流程，用于先从 target model 预生成 hidden states，再用这些 `.ckpt` 数据训练 draft model。离线训练不再在每个 step 内重复前向 target model，适合大模型 target 的 draft 训练、断点复现和训练曲线分析。
 
+数据生成的详细说明、长 system prompt 截断策略、磁盘估算和 `loss_mask` 校验方法见：[DFlash Hidden State Data Generation](scripts/speculative/README_dflash_data_generation.md)。
+
 流程分为四步：
 
 1. 准备 target model、训练数据和 draft config。

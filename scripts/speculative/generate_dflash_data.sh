@@ -21,27 +21,38 @@ NUM_GPUS=${1:-8}
 ATTENTION_BACKEND=${2:-flex_attention}
 TARGET_ATTN_IMPLEMENTATION=${TARGET_ATTN_IMPLEMENTATION:-sdpa}
 TARGET_DEVICE_MAP=${TARGET_DEVICE_MAP:-auto}
+SAMPLE_NUM=${SAMPLE_NUM:-}
+SHARD_SIZE=${SHARD_SIZE:-10000}
+MODEL_MAX_LENGTH=${MODEL_MAX_LENGTH:-3072}
+TRUNCATION_SIDE=${TRUNCATION_SIDE:-right}
 
 # ---- Paths -- modify these to match your environment ----
-TARGET_MODEL_PATH="/mlx_devbox/users/jinyibo.kim/playground/models/qwen3d5_35b_a3b"
-TRAIN_DATA_PATH="/mlx_devbox/users/jinyibo.kim/playground/AngelSlim/dataset/sharegpt_gpt4_qwen/sharegpt_gpt4-qwen3_a22B_output.jsonl"
-OUTPUT_DIR="/mlx_devbox/users/jinyibo.kim/playground/dflash_train_output"  # directory for .ckpt files
+TARGET_MODEL_PATH=${TARGET_MODEL_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/models/qwen3d5_35b_a3b"}
+TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/sft_dataset.jsonl"}
+OUTPUT_DIR=${OUTPUT_DIR:-"/mlx_devbox/users/jinyibo.kim/playground/dflash_train_output_sft"}  # directory for .ckpt files
+DRAFT_CONFIG_PATH=${DRAFT_CONFIG_PATH:-"$ROOT_DIR/configs/qwen3d6_dflash.json"}
+
+SAMPLE_ARGS=""
+if [ -n "$SAMPLE_NUM" ]; then
+    SAMPLE_ARGS="--sample_num $SAMPLE_NUM"
+fi
 
 COMMON_ARGS="\
     $ROOT_DIR/tools/generate_dflash_data.py \
     --target_model_name_or_path $TARGET_MODEL_PATH \
     --target_attn_implementation $TARGET_ATTN_IMPLEMENTATION \
     --target_device_map $TARGET_DEVICE_MAP \
-    --draft_model_config_path $ROOT_DIR/configs/qwen3d6_dflash.json \
+    --draft_model_config_path $DRAFT_CONFIG_PATH \
     --attention_backend $ATTENTION_BACKEND \
     --train_data_path $TRAIN_DATA_PATH \
     --output_dir $OUTPUT_DIR \
-    --model_max_length 3072 \
+    --model_max_length $MODEL_MAX_LENGTH \
+    --truncation_side $TRUNCATION_SIDE \
     --chat_template_type qwen3 \
     --batch_size 1 \
     --num_proc 16 \
-    --sample_num 128 \
-    --shard_size 10000"
+    $SAMPLE_ARGS \
+    --shard_size $SHARD_SIZE"
 
 if [ "$TARGET_DEVICE_MAP" = "auto" ]; then
     CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((NUM_GPUS - 1))) python $COMMON_ARGS

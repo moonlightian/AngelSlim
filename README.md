@@ -261,6 +261,8 @@ Training and Deployment Guide for Eagle3: [LLM](https://angelslim.readthedocs.io
 
 This repository also includes an offline DFlash/DFlare training workflow. It first pre-generates target-model hidden states into `.ckpt` files, then trains the draft model from those cached hidden states. This avoids running the target model in every training step and makes large-target draft training easier to reproduce and inspect.
 
+For detailed data generation notes, long system prompt truncation tradeoffs, storage estimation, and `loss_mask` checks, see [DFlash Hidden State Data Generation](scripts/speculative/README_dflash_data_generation.md).
+
 The workflow has four stages:
 
 1. Prepare the target model, training data, and draft config.
