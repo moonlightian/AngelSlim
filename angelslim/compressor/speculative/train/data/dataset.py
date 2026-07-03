@@ -41,6 +41,7 @@ class DatasetManager:
         display: bool = False,
         cache_in_memory: bool = False,
         target_model_type: Optional[str] = None,
+        no_truncation: bool = False,
     ):
         """
         Initialize DatasetManager with DataArguments.
@@ -62,6 +63,7 @@ class DatasetManager:
         self.display = display
         self.cache_in_memory = cache_in_memory
         self.target_model_type = target_model_type
+        self.no_truncation = no_truncation
 
         # Convert chat_template_type to ChatTemplateType enum
         if chat_template_type is None:
@@ -84,6 +86,7 @@ class DatasetManager:
                 shuffle_seed=data_args.shuffle_seed,
                 chat_template_type=chat_template_type,
                 display=display,
+                no_truncation=no_truncation,
                 target_model_name_or_path=data_args.target_model_name_or_path,
                 output_dir=getattr(data_args, "output_dir", None),
             )

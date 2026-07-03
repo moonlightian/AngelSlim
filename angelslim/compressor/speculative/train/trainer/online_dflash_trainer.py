@@ -750,6 +750,7 @@ class OnlineDFlashTrainer(Eagle3Trainer):
             input_ids=input_ids,
             attention_mask=attention_mask,
             aux_hidden_states_layer_ids=self._aux_hidden_states_layer_ids,
+            return_logits=False,
         )
 
         return {

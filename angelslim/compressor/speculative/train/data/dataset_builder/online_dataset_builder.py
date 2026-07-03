@@ -65,6 +65,7 @@ class OnlineLLMDatasetBuilder(OnlineDatasetBuilder):
             shuffle_seed,
             chat_template_type,
             display,
+            no_truncation=kwargs.get("no_truncation", False),
         )
 
     def get_data_collator(self) -> Any:

@@ -16,20 +16,20 @@ ROOT_DIR=$(dirname $(dirname $SCRIPT_DIR))
 
 # Use local source code instead of installed site-packages
 export PYTHONPATH=$ROOT_DIR:$PYTHONPATH
-
+export CUDA_VISIBLE_DEVICES='2,3,4,5,6,7'
 NUM_GPUS=${1:-8}
 ATTENTION_BACKEND=${2:-flex_attention}
 TARGET_ATTN_IMPLEMENTATION=${TARGET_ATTN_IMPLEMENTATION:-sdpa}
 TARGET_DEVICE_MAP=${TARGET_DEVICE_MAP:-auto}
-SAMPLE_NUM=${SAMPLE_NUM:-}
+SAMPLE_NUM=${SAMPLE_NUM:-10}
 SHARD_SIZE=${SHARD_SIZE:-10000}
-MODEL_MAX_LENGTH=${MODEL_MAX_LENGTH:-3072}
+MODEL_MAX_LENGTH=${MODEL_MAX_LENGTH:-8192}
 TRUNCATION_SIDE=${TRUNCATION_SIDE:-right}
 
 # ---- Paths -- modify these to match your environment ----
-TARGET_MODEL_PATH=${TARGET_MODEL_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/models/qwen3d5_35b_a3b"}
-TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"/mlx_devbox/users/jinyibo.kim/playground/sft_dataset.jsonl"}
-OUTPUT_DIR=${OUTPUT_DIR:-"/mlx_devbox/users/jinyibo.kim/playground/dflash_train_output_sft"}  # directory for .ckpt files
+TARGET_MODEL_PATH=${TARGET_MODEL_PATH:-"/root/workspace/jinyibo/modelhub/qwen3d5_35b_a3b"}
+TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"/root/workspace/jinyibo/datahub/sft_dataset.jsonl"}
+OUTPUT_DIR=${OUTPUT_DIR:-"/root/workspace/jinyibo/output/dflash_train_output_sft"}  # directory for .ckpt files
 DRAFT_CONFIG_PATH=${DRAFT_CONFIG_PATH:-"$ROOT_DIR/configs/qwen3d6_dflash.json"}
 
 SAMPLE_ARGS=""

@@ -51,12 +51,14 @@ class OnlineDatasetBuilder(DatasetBuilder):
         shuffle_seed: int = 42,
         chat_template_type: ChatTemplateType = ChatTemplateType.QWEN3,
         display: bool = False,
+        no_truncation: bool = False,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.shuffle_seed = shuffle_seed
         self.chat_template_type = chat_template_type
         self.display = display
+        self.no_truncation = no_truncation
         self.display_count = 0  # Track how many samples have been displayed
 
         # Get chat template
@@ -234,8 +236,8 @@ class OnlineDatasetBuilder(DatasetBuilder):
                 encoding = self.tokenizer(
                     conversation,
                     return_offsets_mapping=True,
-                    max_length=self.max_length,
-                    truncation=True,
+                    max_length=None if self.no_truncation else self.max_length,
+                    truncation=not self.no_truncation,
                     padding=False,
                 )
                 input_ids = encoding.input_ids
@@ -246,8 +248,8 @@ class OnlineDatasetBuilder(DatasetBuilder):
                 # For Python tokenizers, use alternative approach
                 encoding = self.tokenizer(
                     conversation,
-                    max_length=self.max_length,
-                    truncation=True,
+                    max_length=None if self.no_truncation else self.max_length,
+                    truncation=not self.no_truncation,
                     padding=False,
                 )
                 input_ids = torch.tensor(encoding.input_ids)

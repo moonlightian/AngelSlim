@@ -19,11 +19,13 @@ cross-attention training approach.
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 
 import torch
 import transformers
+from safetensors import safe_open
 
 from angelslim.compressor.speculative import (
     DatasetManager,
@@ -75,6 +77,13 @@ def parse_args():
         help="Target model backend: hf (HuggingFace Transformers)",
     )
     model_group.add_argument(
+        "--target_attn_implementation",
+        type=str,
+        default="flash_attention_2",
+        choices=["flash_attention_2", "sdpa", "eager"],
+        help="Attention implementation used when loading the frozen target model.",
+    )
+    model_group.add_argument(
         "--torch_dtype",
         type=str,
         default="bfloat16",
@@ -103,6 +112,12 @@ def parse_args():
             "'architectures' field from the draft_model_config JSON. "
             "'dflash' -> QwenDFlashDraftModel, 'dflare' -> QwenDFlareDraftModel."
         ),
+    )
+    model_group.add_argument(
+        "--draft_model_init_path",
+        type=str,
+        default=None,
+        help="Optional DFlash/DFlare checkpoint directory or file used to initialize the draft.",
     )
 
     # DFlash-specific arguments
@@ -188,6 +203,12 @@ def parse_args():
         default=False,
         help="Display data samples during preprocessing",
     )
+    data_group.add_argument(
+        "--no_truncation",
+        action="store_true",
+        default=False,
+        help="Disable tokenizer truncation during online dataset preprocessing.",
+    )
 
     # Training arguments
     training_group = parser.add_argument_group("Training Arguments")
@@ -235,6 +256,12 @@ def parse_args():
         type=int,
         default=6,
         help="Total number of training epochs to perform",
+    )
+    training_group.add_argument(
+        "--max_steps",
+        type=int,
+        default=-1,
+        help="If > 0, set the total number of optimizer steps to run.",
     )
     training_group.add_argument(
         "--learning_rate", type=float, default=6e-4, help="Initial learning rate"
@@ -299,6 +326,12 @@ def parse_args():
             "is forced True internally to match AngelSlim's drop_last=True "
             "and avoid FSDP shape mismatches on the trailing batch."
         ),
+    )
+    training_group.add_argument(
+        "--resume_from_checkpoint",
+        action="store_true",
+        default=False,
+        help="Resume Trainer state from the latest checkpoint in output_dir.",
     )
     training_group.add_argument(
         "--gamma_warmup",
@@ -389,6 +422,101 @@ def _setup_wandb(args) -> None:
             print("[WARNING] wandb not installed. " "Install via: pip install wandb")
 
 
+def _iter_checkpoint_tensors(checkpoint_path: str):
+    path = Path(checkpoint_path)
+    if path.is_dir():
+        index_path = path / "model.safetensors.index.json"
+        if index_path.exists():
+            weight_map = json.loads(index_path.read_text())["weight_map"]
+            file_to_keys = {}
+            for key, filename in weight_map.items():
+                file_to_keys.setdefault(path / filename, []).append(key)
+            for tensor_file, keys in file_to_keys.items():
+                with safe_open(str(tensor_file), framework="pt", device="cpu") as f:
+                    for key in keys:
+                        yield key, f.get_tensor(key)
+            return
+
+        safetensor_files = sorted(path.glob("*.safetensors"))
+        if safetensor_files:
+            for tensor_file in safetensor_files:
+                with safe_open(str(tensor_file), framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        yield key, f.get_tensor(key)
+            return
+
+        bin_file = path / "pytorch_model.bin"
+        if bin_file.exists():
+            for key, value in torch.load(bin_file, map_location="cpu").items():
+                yield key, value
+            return
+
+        raise FileNotFoundError(f"No supported checkpoint weights found in {checkpoint_path}")
+
+    if path.suffix == ".safetensors":
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            for key in f.keys():
+                yield key, f.get_tensor(key)
+        return
+
+    for key, value in torch.load(path, map_location="cpu").items():
+        yield key, value
+
+
+def _source_key_for_draft_param(param_key: str, source_keys: set[str]) -> str | None:
+    if param_key in source_keys:
+        return param_key
+    dflash_fallbacks = {
+        ".self_attn.k_proj_target.": ".self_attn.k_proj.",
+        ".self_attn.v_proj_target.": ".self_attn.v_proj.",
+    }
+    for dst, src in dflash_fallbacks.items():
+        if dst in param_key:
+            source_key = param_key.replace(dst, src)
+            if source_key in source_keys:
+                return source_key
+    return None
+
+
+def _load_draft_model_init_weights(draft_model: torch.nn.Module, init_path: str):
+    rank0_print(f"Initializing draft model from: {init_path}")
+    model_state = draft_model.state_dict()
+    source_tensors = dict(_iter_checkpoint_tensors(init_path))
+    source_keys = set(source_tensors)
+
+    load_state = {}
+    skipped_shape = []
+    for param_key, param_value in model_state.items():
+        source_key = _source_key_for_draft_param(param_key, source_keys)
+        if source_key is None:
+            continue
+        source_value = source_tensors[source_key]
+        if tuple(source_value.shape) != tuple(param_value.shape):
+            skipped_shape.append(
+                (param_key, source_key, tuple(source_value.shape), tuple(param_value.shape))
+            )
+            continue
+        load_state[param_key] = source_value.to(dtype=param_value.dtype)
+
+    missing, unexpected = draft_model.load_state_dict(load_state, strict=False)
+    mapped_target_kv = sum(
+        1
+        for key in load_state
+        if ".self_attn.k_proj_target." in key or ".self_attn.v_proj_target." in key
+    )
+    rank0_print(
+        "Draft init loaded "
+        f"{len(load_state)}/{len(model_state)} tensors "
+        f"({mapped_target_kv} DFlare target KV tensors initialized from DFlash KV)."
+    )
+    if skipped_shape:
+        rank0_print(f"Skipped {len(skipped_shape)} tensors due to shape mismatch.")
+    if unexpected:
+        rank0_print(f"Unexpected keys while loading draft init: {unexpected[:10]}")
+    if missing:
+        rank0_print(f"Missing keys after draft init: {len(missing)}")
+
+
 def train():
     args = parse_args()
     _setup_wandb(args)
@@ -460,6 +588,7 @@ def train():
         torch_dtype=torch_dtype,
         trust_remote_code=args.trust_remote_code,
         target_model_type=target_model_type,
+        target_attn_implementation=args.target_attn_implementation,
     )
     rank0_print("Target model loaded successfully")
 
@@ -475,6 +604,8 @@ def train():
     rank0_print("Loading draft model...")
     rank0_print(f"draft_model_config: {draft_model_config}")
     draft_model = create_draft_model(draft_model_config)
+    if args.draft_model_init_path:
+        _load_draft_model_init_weights(draft_model, args.draft_model_init_path)
     rank0_print("Draft model loaded successfully")
     rank0_print(f"Draft model parameters: {sum(p.numel() for p in draft_model.parameters()):,}")
 
@@ -492,6 +623,7 @@ def train():
         model_max_length=args.model_max_length,
         chat_template_type=args.chat_template_type,
         display=args.display,
+        no_truncation=args.no_truncation,
         target_model_type=target_model_type,
     )
     args.modal_type = "DFlash"  # restore for trainer factory
@@ -505,6 +637,7 @@ def train():
     basic_args = {
         "output_dir": args.output_dir,
         "num_train_epochs": args.num_train_epochs,
+        "max_steps": args.max_steps,
     }
 
     batch_args = {
@@ -580,7 +713,7 @@ def train():
     )
 
     # Start training
-    if list(Path(training_args.output_dir).glob("checkpoint-*")):
+    if args.resume_from_checkpoint and list(Path(training_args.output_dir).glob("checkpoint-*")):
         rank0_print("Resuming training from checkpoint...")
         trainer.train(resume_from_checkpoint=True)
     else:

@@ -683,11 +683,13 @@ class TransformersBackend(BaseBackend):
             "trust_remote_code": True,
             # AngelSlim DFlash uses flash_attention_2 by default to match
             # the inference kernel and avoid train/test mismatch.
-            "attn_implementation": "flash_attention_2",
+            "attn_implementation": self.kwargs.get(
+                "target_attn_implementation", "flash_attention_2"
+            ),
         }
         # Only pass through kwargs that are valid for from_pretrained;
         # filter out non-model kwargs like modal_type, target_model_type, etc.
-        _non_model_keys = {"modal_type", "target_model_type"}
+        _non_model_keys = {"modal_type", "target_model_type", "target_attn_implementation"}
         filtered = {k: v for k, v in self.kwargs.items() if k not in _non_model_keys}
         default_kwargs.update(filtered)
         return default_kwargs
@@ -702,7 +704,7 @@ class TransformersBackend(BaseBackend):
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         **kwargs,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Extract hidden states and logits using Transformers backend.
 
@@ -723,12 +725,19 @@ class TransformersBackend(BaseBackend):
             they are masked out by ``loss_mask`` later.
         """
         aux_layer_ids = kwargs.get("aux_hidden_states_layer_ids", None)
+        return_logits = kwargs.get("return_logits", True)
         bsz, seq_len = input_ids.shape
 
         # Process each sample individually to avoid padding-induced hidden
         # state corruption (AngelSlim DFlash per-sample processing).
         hidden_list = []
-        logits_list = []
+        logits_list = [] if return_logits else None
+
+        base_model = None
+        if not return_logits:
+            base_model_prefix = getattr(self.model, "base_model_prefix", None)
+            if base_model_prefix:
+                base_model = getattr(self.model, base_model_prefix, None)
 
         for i in range(bsz):
             # Determine actual (non-padded) length for this sample
@@ -741,11 +750,18 @@ class TransformersBackend(BaseBackend):
             single_ids = input_ids[i : i + 1, :actual_len]
 
             with torch.no_grad():
-                outputs = self.model(
-                    single_ids,
-                    output_hidden_states=True,
-                    use_cache=False,  # AngelSlim DFlash: no KV-cache during training
-                )
+                if base_model is not None:
+                    outputs = base_model(
+                        single_ids,
+                        output_hidden_states=True,
+                        use_cache=False,  # AngelSlim DFlash: no KV-cache during training
+                    )
+                else:
+                    outputs = self.model(
+                        single_ids,
+                        output_hidden_states=True,
+                        use_cache=False,  # AngelSlim DFlash: no KV-cache during training
+                    )
 
             # Extract auxiliary hidden states for this sample
             # h shape: [1, actual_len, D*num_layers]
@@ -756,15 +772,22 @@ class TransformersBackend(BaseBackend):
                 pad_size = seq_len - actual_len
                 # Pad seq dim only (last-but-one dim); hidden dim is untouched
                 h = torch.nn.functional.pad(h, (0, 0, 0, pad_size))
-                logits_padded = torch.nn.functional.pad(outputs.logits, (0, 0, 0, pad_size))
-            else:
+                if return_logits:
+                    logits_padded = torch.nn.functional.pad(
+                        outputs.logits, (0, 0, 0, pad_size)
+                    )
+            elif return_logits:
                 logits_padded = outputs.logits
 
             hidden_list.append(h)
-            logits_list.append(logits_padded)
+            if return_logits:
+                logits_list.append(logits_padded)
 
         # Stack back to batch
         hidden_states = torch.cat(hidden_list, dim=0)  # [B, seq_len, D*num_layers]
+        if not return_logits:
+            return hidden_states, None
+
         logits = torch.cat(logits_list, dim=0)  # [B, seq_len, vocab]
 
         return hidden_states, logits.to(input_ids.device)
